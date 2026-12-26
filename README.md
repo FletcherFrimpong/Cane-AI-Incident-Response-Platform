@@ -37,7 +37,7 @@ The screenshots use the sample scenarios in `enhanced_synthetic_logs/`. The AI a
 - **Ticket-queue workspace** - The UI works like a help desk: views with live counts (Needs your attention, Assigned to you, Unassigned…), a dense incident queue grouped by severity, and an incident page with properties on the left, the conversation in the middle and AI analysis plus response actions on the right.
 - **Automated TDIR pipeline** - Logs are ingested, normalized, correlated into incidents, enriched with threat intelligence and triaged by AI. Analysts are pulled in when the AI asks for review or proposes an action that needs a person.
 - **Incidents only for what matters** - A correlated group opens an incident when its worst event reaches medium severity, a security product raised an alert, or a known attack pattern is recognised. Routine informational events stay as searchable logs and are pulled into the incident if the group escalates later.
-- **Auto-Enrichment** - Before AI analysis, IOCs (IPs, file hashes, domains, URLs) are extracted from log events and queried against VirusTotal and AbuseIPDB when those integrations are configured.
+- **Auto-Enrichment** - Before AI analysis, IOCs (IPs, file hashes, domains, URLs) are extracted from log events and checked against every connected threat-intelligence source, and the accounts and hosts involved are looked up in the connected directory and endpoint tools. Skipped quietly when nothing is connected.
 - **AI-Powered Triage** - Claude, OpenAI or Azure OpenAI, via a system-level key or a per-user key (BYOK). The model classifies severity, identifies the attack type, maps to MITRE ATT&CK, extracts IOCs and recommends response actions.
 - **Guarded containment** - The model only ever suggests. A rule layer (`app/services/triage_guard.py`) decides what happens to each suggestion: see [How auto-containment is gated](#how-auto-containment-is-gated).
 - **Real-Time Log Ingestion** - Webhook, batch API or file upload. Supports all 14 Azure Sentinel ASIM log types with automatic normalization. Machine senders authenticate with an ingest API key.
@@ -87,13 +87,14 @@ Every stage writes to the incident's timeline. That timeline is what drives live
 | Broker / live updates | Redis 7 |
 | AI Providers | Anthropic Claude, OpenAI, Azure OpenAI (BYOK) |
 | Integrations | 27 connectors: see [Platform Integrations](#platform-integrations) |
-| Deployment | Docker Compose (dev), Azure Container Apps (prod) |
+| Deployment | Docker Compose (local development). No production deployment configuration is included |
 
 ## Project Structure
 
 ```
 docs/
 ├── INTEGRATIONS.md             # Per connector: what is verified, what it needs
+├── architecture.svg  pipeline.svg   # The two diagrams above
 └── screenshots/
 my-app/
 ├── docker-compose.yml          # PostgreSQL, Redis, backend, Celery worker + beat, frontend
@@ -262,7 +263,17 @@ VITE_API_TARGET=http://localhost:8000 npm run dev
 
 ### Environment Variables
 
-For Docker, put these in `my-app/.env` (gitignored). For a local backend, copy `backend/.env.example` to `backend/.env`.
+For a local backend, copy `backend/.env.example` to `backend/.env`; every variable below is read from it.
+
+For Docker, `docker-compose.yml` has no `env_file`. Each container receives only the variables written into its `environment:` block, and `my-app/.env` (gitignored) is used only to fill in those values. The backend and Celery worker are given:
+
+- `CANE_DEBUG`, `CANE_JWT_SECRET_KEY`, `CANE_ENCRYPTION_MASTER_KEY`
+- `CANE_AUTO_TRIAGE_ENABLED`, `CANE_AUTO_TRIAGE_PROVIDER`, `CANE_AUTO_TRIAGE_API_KEY`, `CANE_AUTO_TRIAGE_MODEL`
+- `CANE_INGEST_API_KEY`, `CANE_PUBLIC_URL`, `CANE_ALLOW_SELF_REGISTRATION`, `CANE_AUTO_RESPONSE_CONFIDENCE_THRESHOLD`
+
+The database, Redis and Celery URLs are fixed in the compose file, and `CANE_FRONTEND_PORT` sets the frontend's published port. Anything else (for example `CANE_AUTO_TRIAGE_AZURE_ENDPOINT`, `CANE_INCIDENT_MIN_SEVERITY`, `CANE_AUTO_EXECUTE_ACTION_TYPES`, `CANE_NOTIFY_MIN_SEVERITY`, `CANE_TICKET_MIN_SEVERITY`, `CANE_SOURCE_POLL_SECONDS`) does not reach the containers from `my-app/.env`: add it to the `environment:` block of the `backend` and `celery_worker` services first.
+
+`CANE_DEBUG` is `true` by default in `docker-compose.yml` and in `backend/.env.example` (the built-in default in `config.py`, used only when it is set nowhere, is `false`). In debug mode the backend accepts the development-default JWT and encryption secrets with a warning; with `CANE_DEBUG=false` it refuses to start while either is still the default.
 
 ```env
 # Required outside local development. With CANE_DEBUG=false the backend refuses to
@@ -278,12 +289,21 @@ CANE_REDIS_URL=redis://localhost:6379/0
 CANE_AUTO_TRIAGE_ENABLED=true
 CANE_AUTO_TRIAGE_PROVIDER=claude          # claude, openai, azure_openai (or mock, debug only)
 CANE_AUTO_TRIAGE_API_KEY=sk-ant-...       # System-level LLM API key
-CANE_AUTO_TRIAGE_MODEL=                   # Optional model override (Claude default: claude-opus-5-5)
+CANE_AUTO_TRIAGE_MODEL=                   # Optional model override (defaults: claude-opus-5-5 for Claude,
+                                          # gpt-4o for OpenAI; for Azure OpenAI the deployment name, default gpt-4o)
 CANE_AUTO_TRIAGE_AZURE_ENDPOINT=          # Required for azure_openai
+CANE_AUTO_TRIAGE_DELAY_SECONDS=5          # Wait after an incident opens so the rest of a burst lands first
+
+# Enrichment before triage
+CANE_AUTO_ENRICHMENT_ENABLED=true
+CANE_AUTO_ENRICHMENT_MAX_IOCS=4           # Values looked up per indicator type, and per account / host list
 
 # Ingestion
 CANE_INGEST_API_KEY=                      # Machine senders send this as the X-API-Key header
 CANE_INCIDENT_MIN_SEVERITY=medium         # Correlated groups below this stay as logs
+CANE_INCIDENT_MIN_SEVERITY_UNCORRELATED=high  # An event with no correlation ID opens its own incident at or above this
+CANE_INGEST_MAX_BATCH_EVENTS=5000         # Most events accepted in one batch request
+CANE_INGEST_MAX_UPLOAD_BYTES=20971520     # Largest file accepted by upload (20 MiB)
 
 # Containment
 CANE_AUTO_RESPONSE_CONFIDENCE_THRESHOLD=0.95
@@ -297,7 +317,23 @@ CANE_PUBLIC_URL=https://cane.example.com
 CANE_NOTIFY_MIN_SEVERITY=high             # Announce incidents at or above this severity
 CANE_TICKET_MIN_SEVERITY=high             # Open tickets at or above this severity
 CANE_SOURCE_POLL_SECONDS=60               # How often log sources are polled
+
+# Browser origins allowed to call the API (JSON list)
+CANE_CORS_ORIGINS='["http://localhost:5173","http://localhost:3000","http://localhost:3002"]'
+
+# Celery (local backend defaults; docker-compose sets its own)
+CANE_CELERY_BROKER_URL=redis://localhost:6379/1
+CANE_CELERY_RESULT_BACKEND=redis://localhost:6379/2
 ```
+
+### Before production
+
+`docker-compose.yml` is for local development only (source mounted into the containers, `--reload`, dev servers, fixed database password). Before running Cane AI anywhere that matters:
+
+- Set `CANE_DEBUG=false`.
+- Set real `CANE_JWT_SECRET_KEY` and `CANE_ENCRYPTION_MASTER_KEY` values (`openssl rand -hex 32`).
+- Change the database password from `cane_secret`, in `CANE_DATABASE_URL` and on the database itself.
+- Set `CANE_CORS_ORIGINS` to the address analysts use.
 
 ### Sending logs from Sentinel (or anything else)
 
@@ -328,8 +364,8 @@ Dropped suggestions are kept on the analysis with the reason and shown on the in
 # Unit tests: the guard, normalisation, incident rules
 docker compose exec backend python -m pytest tests -q
 
-# End-to-end against the running stack (69 checks: auth, RBAC, ingestion,
-# correlation, triage, action approval, playbooks, incident lifecycle)
+# End-to-end against the running stack (auth, RBAC, ingestion, correlation,
+# triage, action approval, playbooks, incident lifecycle)
 CANE_E2E_EMAIL=admin@example.com CANE_E2E_PASSWORD=... python my-app/backend/scripts/e2e_test.py --ai
 ```
 
@@ -349,12 +385,12 @@ CANE_E2E_EMAIL=admin@example.com CANE_E2E_PASSWORD=... python my-app/backend/scr
 | Endpoint Group | Routes | Description |
 |---------------|--------|-------------|
 | `/api/v1/auth` | 3 | Register (first account / admin only), login, refresh token |
-| `/api/v1/users` | 9 | Profile, team management (create, role, deactivate), API keys |
-| `/api/v1/logs` | 5 | Ingest, batch, upload, query, schemas |
-| `/api/v1/incidents` | 10 | Queue views with counts, search, CRUD, assign, escalate, close, timeline, evidence, notes |
+| `/api/v1/users` | 10 | Profile, team management (create, role, deactivate), API keys |
+| `/api/v1/logs` | 6 | Ingest, batch, upload, query, event detail, schemas |
+| `/api/v1/incidents` | 12 | Queue views with counts, search, CRUD, assign, escalate, close, enrich, timeline, evidence, notes |
 | `/api/v1/triage` | 4 | AI analyze, results, recommendations, correlate |
-| `/api/v1/playbooks` | 9 | CRUD, steps, attach to incident, advance step |
-| `/api/v1/actions` | 4 | Execute, approve, reject, history |
+| `/api/v1/playbooks` | 11 | CRUD, add / edit / delete steps, attach to incident, advance step |
+| `/api/v1/actions` | 5 | Pending, execute, approve, reject, history |
 | `/api/v1/dashboard` | 4 | Overview, threats, geo, timeline |
 | `/api/v1/integrations` | 8 | CRUD, platforms, test, health |
 | `/api/v1/events` | 1 | Live update stream (server-sent events) |
@@ -384,4 +420,4 @@ CANE_E2E_EMAIL=admin@example.com CANE_E2E_PASSWORD=... python my-app/backend/scr
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
